@@ -1,0 +1,354 @@
+esphome:
+  name: nerf-tracker
+  friendly_name: Nerf Motion Tracker
+  includes:
+    - tracker_ui.h
+  project:
+    name: home_diy.nerf_tracker
+    version: "1.0.0"
+  on_boot:
+    priority: -100
+    then:
+      - delay: 3s
+      - switch.turn_on: radar_details
+
+esp32:
+  board: esp32-c3-devkitm-1
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+  hardware_uart: USB_SERIAL_JTAG
+
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: !secret nerf_tracker_api_key
+
+ota:
+  - platform: esphome
+    password: !secret nerf_tracker_ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  reboot_timeout: 0s
+  power_save_mode: none
+  # Some Super Mini boards fail active probing at the default high TX power.
+  output_power: 8.5dB
+
+uart:
+  id: radar_uart
+  tx_pin: GPIO21
+  rx_pin: GPIO20
+  baud_rate: 115200
+  rx_buffer_size: 2048
+
+seeed_mr24hpc1:
+  id: radar
+  uart_id: radar_uart
+
+spi:
+  clk_pin: GPIO4
+  mosi_pin: GPIO6
+
+display:
+  - platform: mipi_spi
+    id: tracker_display
+    model: ST7735
+    cs_pin: GPIO7
+    dc_pin: GPIO3
+    reset_pin: GPIO10
+    data_rate: 4MHz
+    color_order: BGR
+    color_depth: 16
+    dimensions:
+      width: 128
+      height: 128
+      offset_width: 0
+      offset_height: 32
+    transform:
+      mirror_x: true
+      mirror_y: true
+      swap_xy: false
+    update_interval: 100ms
+    lambda: |-
+      tracker_state().draw(it, millis(), id(radar_presence).has_state(),
+          id(radar_presence).state, id(display_enabled).state,
+          id(scan_animation).state, id(presence_marker).state);
+
+interval:
+  - interval: 10s
+    then:
+      - lambda: |-
+          ESP_LOGI("tracker", "uptime=%u frames=%u fresh=%d motion=%d energy=%.0f distance=%.1f", millis()/1000, tracker_state().frame_count, tracker_state().fresh(millis()), tracker_state().contact, tracker_state().move_energy, tracker_state().move_distance);
+  - interval: 50ms
+    then:
+      - lambda: |-
+          tracker_state().tune(id(motion_on).state, id(motion_off).state,
+              uint32_t(id(contact_hold).state), uint32_t(id(scan_period).state));
+          tracker_state().tick(millis());
+          if (!id(ping_echo).is_running() &&
+              tracker_state().ping_due(millis(), id(sound_enabled).state))
+            id(ping_echo).execute();
+
+output:
+  - platform: ledc
+    id: piezo_output
+    pin: GPIO5
+
+rtttl:
+  id: tracker_ping
+  output: piezo_output
+  gain: 50%
+  on_finished_playback:
+    - logger.log:
+        level: INFO
+        format: "PING playback finished"
+
+binary_sensor:
+  - platform: seeed_mr24hpc1
+    mr24hpc1_id: radar
+    has_target:
+      id: radar_presence
+      name: Pritomnost hlasena radarem
+  - platform: template
+    id: filtered_motion
+    name: Pohybovy kontakt
+    device_class: motion
+    lambda: return tracker_state().fresh(millis()) && tracker_state().contact;
+  - platform: template
+    name: Data radaru dostupna
+    device_class: connectivity
+    entity_category: diagnostic
+    lambda: return tracker_state().fresh(millis());
+  - platform: status
+    name: Pripojeni
+
+sensor:
+  - platform: seeed_mr24hpc1
+    mr24hpc1_id: radar
+    custom_spatial_static_value:
+      id: raw_static_energy
+      internal: true
+    custom_presence_of_detection:
+      id: raw_static_distance
+      internal: true
+    custom_spatial_motion_value:
+      id: raw_move_energy
+      internal: true
+    custom_motion_distance:
+      id: raw_move_distance
+      internal: true
+      on_value:
+        then:
+          - lambda: |-
+              tracker_state().frame(millis(), id(raw_static_energy).state,
+                  id(raw_static_distance).state, id(raw_move_energy).state, x);
+  - platform: template
+    name: Vzdalenost pohybu
+    id: contact_distance
+    unit_of_measurement: m
+    device_class: distance
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 1s
+    lambda: |-
+      return tracker_state().fresh(millis()) && tracker_state().contact ? tracker_state().move_distance : NAN;
+  - platform: template
+    name: Vzdalenost mikropohybu
+    unit_of_measurement: m
+    device_class: distance
+    state_class: measurement
+    accuracy_decimals: 1
+    update_interval: 1s
+    lambda: |-
+      return tracker_state().fresh(millis()) && id(radar_presence).has_state() &&
+          id(radar_presence).state && tracker_state().static_distance > 0 ? tracker_state().static_distance : NAN;
+  - platform: template
+    name: Intenzita pohybu
+    id: motion_energy
+    icon: mdi:waveform
+    accuracy_decimals: 0
+    update_interval: 1s
+    lambda: |-
+      return tracker_state().fresh(millis()) ? tracker_state().move_energy : NAN;
+  - platform: template
+    name: Intenzita mikropohybu
+    accuracy_decimals: 0
+    update_interval: 1s
+    lambda: |-
+      return tracker_state().fresh(millis()) ? tracker_state().static_energy : NAN;
+  - platform: wifi_signal
+    name: WiFi signal
+    update_interval: 30s
+    entity_category: diagnostic
+  - platform: uptime
+    name: Doba behu
+    update_interval: 10s
+    entity_category: diagnostic
+  - platform: template
+    name: Pocet prijatych mereni
+    accuracy_decimals: 0
+    update_interval: 10s
+    entity_category: diagnostic
+    lambda: return tracker_state().frame_count;
+
+number:
+  - platform: template
+    name: Prah zapnuti pohybu
+    id: motion_on
+    entity_category: config
+    min_value: 1
+    max_value: 250
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 40
+  - platform: template
+    name: Prah udrzeni pohybu
+    id: motion_off
+    entity_category: config
+    min_value: 0
+    max_value: 249
+    step: 1
+    optimistic: true
+    restore_value: true
+    initial_value: 25
+  - platform: template
+    name: Podrzeni kontaktu
+    id: contact_hold
+    entity_category: config
+    min_value: 100
+    max_value: 3000
+    step: 100
+    unit_of_measurement: ms
+    optimistic: true
+    restore_value: true
+    initial_value: 600
+  - platform: template
+    name: Perioda skenu
+    id: scan_period
+    entity_category: config
+    min_value: 100
+    max_value: 3000
+    step: 100
+    unit_of_measurement: ms
+    optimistic: true
+    restore_value: true
+    initial_value: 500
+
+switch:
+  - platform: template
+    name: Zvuk detekce
+    id: sound_enabled
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    turn_off_action:
+      - script.stop: ping_echo
+      - rtttl.stop:
+          id: tracker_ping
+  - platform: seeed_mr24hpc1
+    mr24hpc1_id: radar
+    underlying_open_function:
+      id: radar_details
+      internal: true
+  - platform: template
+    name: Displej
+    id: display_enabled
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: template
+    name: Animace skenu
+    id: scan_animation
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  - platform: template
+    name: Znacka mikropohybu
+    id: presence_marker
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+
+button:
+  - platform: template
+    name: Test zvuku
+    entity_category: diagnostic
+    on_press:
+      - script.execute: ping_echo
+  - platform: restart
+    name: Restart trackeru
+    entity_category: diagnostic
+  - platform: safe_mode
+    name: Servisni restart pro OTA
+    entity_category: diagnostic
+  - platform: template
+    name: Test bez WiFi na 30 sekund
+    id: offline_test
+    entity_category: diagnostic
+    on_press:
+      - script.execute: test_offline
+
+script:
+  - id: ping_echo
+    mode: single
+    then:
+      - lambda: |-
+          id(tracker_ping).set_gain(0.50f);
+          id(tracker_ping).play("Ping:d=16,o=5,b=150:a");
+      - wait_until:
+          condition:
+            lambda: return !id(tracker_ping).is_playing();
+          timeout: 500ms
+      - delay: 55ms
+      - lambda: |-
+          id(tracker_ping).set_gain(0.12f);
+          id(tracker_ping).play("Echo1:d=32,o=5,b=180:a");
+      - wait_until:
+          condition:
+            lambda: return !id(tracker_ping).is_playing();
+          timeout: 500ms
+      - delay: 60ms
+      - lambda: |-
+          id(tracker_ping).set_gain(0.03f);
+          id(tracker_ping).play("Echo2:d=32,o=5,b=240:a");
+      - wait_until:
+          condition:
+            lambda: return !id(tracker_ping).is_playing();
+          timeout: 500ms
+      - lambda: id(tracker_ping).set_gain(0.50f);
+      - logger.log:
+          level: INFO
+          format: "PING echo sequence complete"
+  - id: test_offline
+    mode: single
+    then:
+      - logger.log:
+          level: INFO
+          format: "OFFLINE TEST begin: WiFi off for 30 seconds, tracker keeps running"
+      - wifi.disable:
+      - delay: 30s
+      - wifi.enable:
+      - logger.log:
+          level: INFO
+          format: "OFFLINE TEST complete: WiFi enabled without reboot"
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: IP adresa
+      entity_category: diagnostic
+  - platform: version
+    name: ESPHome verze
+    entity_category: diagnostic
+  - platform: seeed_mr24hpc1
+    mr24hpc1_id: radar
+    product_model:
+      name: Model radaru
+    hardware_version:
+      name: Firmware radaru
